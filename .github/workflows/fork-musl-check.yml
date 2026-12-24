@@ -1,0 +1,104 @@
+name: Fork musl check
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl, npm: linux-x64-musl }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl, npm: linux-arm64-musl }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl compiler
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+      - name: Smoke-test musl binary
+        if: endsWith(matrix.target, '-musl')
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/rust-anything"
+          file_output=$(file "$bin")
+          echo "$file_output"
+          echo "$file_output" | grep -E 'statically linked|static-pie linked'
+          "$bin" --version
+      - name: Run in Alpine 3.20
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/rust-anything"
+          docker run --rm -v "$PWD:/work" -w /work alpine:3.20 "$bin" --version
+
+  npm-bundle:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+      - name: Build and exercise a musl-only npm bundle
+        shell: bash
+        run: |
+          bundle="$RUNNER_TEMP/rust-anything"
+          cp -R npm/rust-anything "$bundle"
+          mkdir -p "$bundle/binaries/linux-x64-musl"
+          cp target/x86_64-unknown-linux-musl/release/rust-anything \
+            "$bundle/binaries/linux-x64-musl/rust-anything"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+          alpine_output=$(docker run --rm -v "$bundle:/app:ro" -w /app \
+            node:22-alpine node bin/rust-anything.js --version)
+          echo "$alpine_output"
+          echo "$alpine_output" | grep -Fx "rust-anything $version"
+
+          set +e
+          bookworm_output=$(docker run --rm -v "$bundle:/app:ro" -w /app \
+            node:22-bookworm node bin/rust-anything.js --version 2>&1)
+          bookworm_status=$?
+          set -e
+          echo "$bookworm_output"
+          test "$bookworm_status" -ne 0
+          echo "$bookworm_output" | \
+            grep -Fx 'rust-anything: missing bundled binary for linux-x64. Reinstall rust-anything.'
+
+  glibc-symbol:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Report the v6.4.0 GNU binary's highest GLIBC requirement
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/glibc-release" "$RUNNER_TEMP/glibc-unpacked"
+          gh release download v6.4.0 -R erkamyaman/rust-anything \
+            --pattern '*x86_64-unknown-linux-gnu.tar.gz' \
+            --dir "$RUNNER_TEMP/glibc-release"
+          tar -xzf "$RUNNER_TEMP/glibc-release/"*.tar.gz -C "$RUNNER_TEMP/glibc-unpacked"
+          bin=$(find "$RUNNER_TEMP/glibc-unpacked" -type f -name rust-anything -print -quit)
+          test -n "$bin"
+          highest=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
+          test -n "$highest"
+          echo "Highest required GLIBC symbol version: $highest"
